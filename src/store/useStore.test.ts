@@ -1050,7 +1050,7 @@ describe("project open queue + dirtiness (F37)", () => {
 });
 
 describe("Excel web-page open route", () => {
-  it.each(["sheet.htm", "sheet.HTML", "book.mht", "book.MHTML"])(
+  it.each(["sheet.htm", "sheet.HTML", "book.mht", "book.MHTML", "report.xls", "report.XLS"])(
     "opens %s with the Excel chooser, not the CSV parser",
     async (file) => {
       const path = `C:/data/${file}`;

@@ -477,7 +477,7 @@ fn data_to_cell(d: &Data) -> (String, CellKind) {
 /// ranges, formula and merged-cell counts, header candidates and a bounded
 /// preview per sheet. Read-only — nothing is imported.
 pub fn inspect(path: &Path, ctx: Option<&JobCtx>) -> AppResult<WorkbookInfo> {
-    if excel_web::is_web_path(path) {
+    if excel_web::is_web_candidate_path(path) {
         let sheets = excel_web::read(path, ctx)?
             .into_iter()
             .map(|sheet| SheetInfo {
@@ -972,7 +972,7 @@ fn infer_column(kinds: &[CellKind]) -> LogicalType {
 /// Materialise the selected source into a [`Grid`] (the shared core of
 /// [`preview`] and [`import`]).
 fn materialize(path: &Path, opts: &ExcelImportOptions, ctx: Option<&JobCtx>) -> AppResult<Grid> {
-    if excel_web::is_web_path(path) {
+    if excel_web::is_web_candidate_path(path) {
         return materialize_web(path, opts, ctx);
     }
     let mut wb = open(path)?;
@@ -2270,13 +2270,19 @@ mod tests {
     }
 
     #[test]
-    fn web_page_values_round_trip_as_typed_xlsx() {
+    fn wps_xls_web_page_values_round_trip_as_typed_xlsx() {
         let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("report.html");
-        let html = r#"<table><caption>明细</caption><tr><th>编号<th>金额<th>日期<th>备注
-            <tr><td x:str>000012345678901234<td x:num>-363.00<td x:num>2026-12-14<td x:str>=1+1
-            <tr><td x:str>000000000000000001<td x:num>25.50<td x:num>2026-12-15<td>&nbsp;
-            </table>"#;
+        let src = dir.path().join("report.xls");
+        let html = concat!(
+            "MIME-Version: 1.0\r\nX-Document-Type: Worksheet\r\n",
+            "Content-Location: file:///C:/ksoet/worksheet.htm\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\nContent-Type: text/html; charset=us-ascii\r\n\r\n",
+            "<html><meta charset=3Dutf-8><table><caption>&#26126;&#32454;</caption>",
+            "<tr><th>&#32534;&#21495;<th>&#37329;&#39069;<th>&#26085;&#26399;<th>&#22791;&#27880;",
+            "<tr><td x:str>000012345678901234<td x:num=3D\"-363\">-363.00<td x:num>2026-12-14<td x:str>=3D1+1",
+            "<tr><td x:str>000000000000000001<td x:num>25.50<td x:num>2026-12-15<td>&nbsp;",
+            "</table></html>\r\n",
+        );
         std::fs::write(&src, html).unwrap();
         let info = inspect(&src, None).unwrap();
         assert_eq!(info.sheets[0].name, "明细");

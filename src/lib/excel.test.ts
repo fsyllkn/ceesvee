@@ -12,7 +12,7 @@ import {
   gridWidthsPx,
   headerCandidateChips,
   isValidA1Range,
-  isExcelWebPath,
+  isExcelWebCandidatePath,
   outputColumnsForScope,
   sanitizeSheetName,
   sizingForScope,
@@ -370,15 +370,15 @@ describe("defaults & file name", () => {
 const _src: ExcelSource = { kind: "sheet", name: "x" };
 void _src;
 
-describe("isExcelWebPath", () => {
-  it.each(["sheet.htm", "sheet.HTML", "file.mht", "file.MHTML"])(
+describe("isExcelWebCandidatePath", () => {
+  it.each(["sheet.htm", "sheet.HTML", "file.mht", "file.MHTML", "WPS.XLS"])(
     "routes %s to Excel import",
     (path) => {
-      expect(isExcelWebPath(path)).toBe(true);
+      expect(isExcelWebCandidatePath(path)).toBe(true);
     },
   );
 
-  it.each(["sheet.html.csv", "sheet.xlsx", "sheet.xls"])("does not match %s", (path) => {
-    expect(isExcelWebPath(path)).toBe(false);
+  it.each(["sheet.html.csv", "sheet.xlsx", "sheet.xls.csv"])("does not match %s", (path) => {
+    expect(isExcelWebCandidatePath(path)).toBe(false);
   });
 });

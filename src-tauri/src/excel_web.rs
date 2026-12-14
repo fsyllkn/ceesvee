@@ -30,24 +30,71 @@ pub struct WebSheet {
     pub merges: Vec<Dimensions>,
 }
 
-pub fn is_web_path(path: &Path) -> bool {
+fn extension(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+}
+
+/// File types dispatched to the web-table importer. An .xls suffix is only
+/// a candidate: the on-disk header must confirm HTML or MHTML.
+pub fn is_web_candidate_path(path: &Path) -> bool {
     matches!(
-        path.extension()
-            .and_then(|s| s.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("htm" | "html" | "mht" | "mhtml")
+        extension(path).as_deref(),
+        Some("htm" | "html" | "mht" | "mhtml" | "xls")
     )
 }
 
-fn is_archive(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|s| s.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("mht" | "mhtml")
+#[derive(Debug, Clone, Copy)]
+enum WebFormat {
+    Html,
+    Mhtml,
+}
+
+fn detect_xls_web_format(bytes: &[u8]) -> AppResult<WebFormat> {
+    let unsupported = || {
+        AppError::invalid(
+        "this .xls file is not an HTML/MHTML workbook. For a legacy Excel binary .xls, open it in Excel or WPS and save a copy as .xlsx",
     )
+    };
+    // The OLE signature is common for true binary .xls workbooks. Never
+    // interpret that container as either HTML or delimited text.
+    if bytes.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") {
+        return Err(unsupported());
+    }
+
+    let prefix = &bytes[..bytes.len().min(16 * 1024)];
+    let mime_prefix = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(prefix);
+    if let Ok((headers, _)) = mailparse::parse_headers(mime_prefix) {
+        if let Some(value) = headers.get_first_value("Content-Type") {
+            let ty = mailparse::parse_content_type(&value).mimetype;
+            if matches!(ty.as_str(), "text/html" | "multipart/related")
+                || (ty.starts_with("multipart/")
+                    && headers.get_first_value("MIME-Version").is_some())
+            {
+                return Ok(WebFormat::Mhtml);
+            }
+        }
+    }
+
+    // A second common export writes plain HTML with an .xls suffix.
+    // Only recognize an actual opening markup signature, not a string like
+    // "<table" quoted somewhere in a CSV or binary workbook.
+    static HTML_START: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?is)^(?:\s|<!--.*?-->)*(?:<!doctype\s+html[\s>]|<(?:html|head|body|table|meta)[\s/>])").unwrap()
+    });
+    if HTML_START.is_match(&decode_html(prefix, None)) {
+        return Ok(WebFormat::Html);
+    }
+    Err(unsupported())
+}
+
+fn format_for_path(path: &Path, bytes: &[u8]) -> AppResult<WebFormat> {
+    match extension(path).as_deref() {
+        Some("xls") => detect_xls_web_format(bytes),
+        Some("mht" | "mhtml") => Ok(WebFormat::Mhtml),
+        _ => Ok(WebFormat::Html),
+    }
 }
 
 fn too_large() -> AppError {
@@ -75,7 +122,11 @@ fn decode_html(bytes: &[u8], mime_charset: Option<&str>) -> String {
     static META_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<meta\b[^>]*>").unwrap());
     static CHARSET: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"(?i)\bcharset\s*=\s*["']?([\w-]+)"#).unwrap());
-    let mime = mime_charset.and_then(|s| Encoding::for_label(s.as_bytes()));
+    let mime = mime_charset
+        .filter(|s| {
+            bytes.is_ascii() || !matches!(&*s.trim().to_ascii_lowercase(), "us-ascii" | "ascii")
+        })
+        .and_then(|s| Encoding::for_label(s.as_bytes()));
     let meta = || {
         META_TAG
             .find_iter(&bytes[..bytes.len().min(16 * 1024)])
@@ -367,7 +418,7 @@ pub fn read(path: &Path, ctx: Option<&JobCtx>) -> AppResult<Vec<WebSheet>> {
     }
     let mut sheets = Vec::new();
     let mut budget = MAX_CELLS;
-    if is_archive(path) {
+    if matches!(format_for_path(path, &bytes)?, WebFormat::Mhtml) {
         let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
         let root = mailparse::parse_mail(bytes)
             .map_err(|e| AppError::invalid(format!("could not read the MHTML archive: {e}")))?;
@@ -395,6 +446,61 @@ pub fn read(path: &Path, ctx: Option<&JobCtx>) -> AppResult<Vec<WebSheet>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xls_sniffs_plain_html_but_rejects_binary_and_non_html_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.XLS");
+        std::fs::write(&path, b"\xef\xbb\xbf<!-- WPS -->\n<html><body><table><tr><td>000012</td></tr></table></body></html>").unwrap();
+        assert!(is_web_candidate_path(&path));
+        let sheets = read(&path, None).unwrap();
+        assert_eq!(
+            sheets[0].cells.get_value((0, 0)),
+            Some(&Data::String("000012".into()))
+        );
+
+        for not_web in [
+            b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1".as_slice(),
+            b"some,csv\n<foo>,<table",
+            b"<?xml version='1.0'?><Workbook/>",
+        ] {
+            std::fs::write(&path, not_web).unwrap();
+            assert!(read(&path, None)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("not an HTML/MHTML workbook"));
+        }
+    }
+
+    #[test]
+    fn xls_sniffs_single_mime_part_and_decodes_before_html() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.xls");
+        let wps_style = concat!(
+            "MIME-Version: 1.0\r\nX-Document-Type: Worksheet\r\n",
+            "Content-Location: file:///C:/ksoet/worksheet.htm\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\nContent-Type: text/html; charset=\"us-ascii\"\r\n\r\n",
+            "<html><head><meta charset=3D\"utf-8\"></head><body><table>",
+            "<tr><td>&#37329;&#39069;<td>=E6=97=A5=E6=9C=9F",
+            "<tr><td x:num=3D\"-363\">-3=\r\n63.00<td x:num>2026-01-09",
+            "</table></body></html>\r\n",
+        );
+        std::fs::write(&path, wps_style).unwrap();
+        let sheets = read(&path, None).unwrap();
+        let s = &sheets[0];
+        assert_eq!((s.cells.height(), s.cells.width()), (2, 2));
+        assert_eq!(
+            s.cells.get_value((0, 0)),
+            Some(&Data::String("金额".into()))
+        );
+        assert_eq!(
+            s.cells.get_value((0, 1)),
+            Some(&Data::String("日期".into()))
+        );
+        assert_eq!(s.cells.get_value((1, 0)), Some(&Data::Float(-363.0)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), wps_style);
+    }
 
     #[test]
     fn html_keeps_values_and_blank_cells_without_loading_resources() {

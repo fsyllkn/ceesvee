@@ -457,4 +457,5 @@ export function suggestExcelFileName(base: string): string {
 }
 
 /** Excel web-page files use the workbook import chooser, not CSV parsing. */
-export const isExcelWebPath = (path: string): boolean => /\.(?:html?|mht(?:ml)?)$/i.test(path);
+export const isExcelWebCandidatePath = (path: string): boolean =>
+  /\.(?:html?|mht(?:ml)?|xls)$/i.test(path);

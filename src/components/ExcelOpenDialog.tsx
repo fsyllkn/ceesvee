@@ -6,7 +6,7 @@ import {
   defaultSource,
   headerCandidateChips,
   isValidA1Range,
-  isExcelWebPath,
+  isExcelWebCandidatePath,
   sheetKindLabel,
   visibilityLabel,
   type ExcelImportUi,
@@ -74,7 +74,7 @@ export function ExcelOpenDialog() {
 
   if (!st) return null;
 
-  const web = isExcelWebPath(st.path);
+  const web = isExcelWebCandidatePath(st.path);
   const preview = st.preview;
   const importing = derive?.kind === "excelImport";
   const scanning = st.previewJobId != null;

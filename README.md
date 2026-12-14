@@ -60,7 +60,9 @@ and faithful on large, real-world delimited files.**
   all survive intact.
 - **Import Excel web pages (`.htm`, `.html`, `.mht`, `.mhtml`)** — choose
   **Open Excel…**, select a table or an embedded worksheet, and preview before
-  importing. The importer reads cells without rendering the page, executing
+  importing. WPS/Excel web tables with an `.xls` suffix are detected from
+  their contents; legacy binary XLS is not supported. The importer reads cells
+  without rendering the page, executing
   scripts, or loading linked files. For a multi-file Excel web page, open the
   actual worksheet HTML or save the workbook as single-file MHTML or XLSX.
 - **Open Excel `.xlsx`** — a chooser lists every sheet (including hidden and

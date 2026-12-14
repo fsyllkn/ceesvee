@@ -40,7 +40,7 @@ import { annotationExportName } from "../lib/annotations";
 import { currentOpenOptions, fingerprintKey } from "../lib/reopen";
 import { defaultImportOptions } from "../lib/jsonImport";
 import { suggestJsonFileName } from "../lib/jsonExport";
-import { isExcelWebPath } from "../lib/excel";
+import { isExcelWebCandidatePath } from "../lib/excel";
 import {
   defaultColumnarOpenOptions,
   isColumnarPath,
@@ -266,8 +266,11 @@ const COLUMNAR_FILE_FILTERS = [
 
 /** File filter for the Excel `.xlsx` open/export dialogs (F34). */
 const EXCEL_FILE_FILTERS = [{ name: "Excel workbook", extensions: ["xlsx"] }];
-const EXCEL_WEB_EXTENSIONS = ["htm", "html", "mht", "mhtml"];
-const EXCEL_WEB_FILE_FILTER = { name: "HTML / MHTML tables", extensions: EXCEL_WEB_EXTENSIONS };
+const EXCEL_WEB_EXTENSIONS = ["htm", "html", "mht", "mhtml", "xls"];
+const EXCEL_WEB_FILE_FILTER = {
+  name: "HTML / MHTML tables (including .xls)",
+  extensions: EXCEL_WEB_EXTENSIONS,
+};
 const EXCEL_OPEN_FILTER = [
   { name: "Excel workbook / HTML / MHTML", extensions: ["xlsx", ...EXCEL_WEB_EXTENSIONS] },
 ];
@@ -3357,7 +3360,7 @@ export const useStore = create<Store>((set, get) => {
       }
       // F34: Excel workbooks route through the open chooser (sheet/table/range
       // selection + import options), never the CSV open path.
-      if (lower.endsWith(".xlsx") || isExcelWebPath(path)) {
+      if (lower.endsWith(".xlsx") || isExcelWebCandidatePath(path)) {
         await get().openExcelImport(path);
         return;
       }
