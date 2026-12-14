@@ -12,6 +12,7 @@ import {
   gridWidthsPx,
   headerCandidateChips,
   isValidA1Range,
+  isExcelWebPath,
   outputColumnsForScope,
   sanitizeSheetName,
   sizingForScope,
@@ -368,3 +369,16 @@ describe("defaults & file name", () => {
 // A tiny type-level anchor so an ExcelSource typo fails the build.
 const _src: ExcelSource = { kind: "sheet", name: "x" };
 void _src;
+
+describe("isExcelWebPath", () => {
+  it.each(["sheet.htm", "sheet.HTML", "file.mht", "file.MHTML"])(
+    "routes %s to Excel import",
+    (path) => {
+      expect(isExcelWebPath(path)).toBe(true);
+    },
+  );
+
+  it.each(["sheet.html.csv", "sheet.xlsx", "sheet.xls"])("does not match %s", (path) => {
+    expect(isExcelWebPath(path)).toBe(false);
+  });
+});

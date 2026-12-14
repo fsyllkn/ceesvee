@@ -61,6 +61,9 @@ parquet = { version = "59", default-features = false, features = ["arrow", "snap
 # no extra chrono feature is needed on the writer).
 calamine = { version = "0.36", features = ["dates"] }
 rust_xlsxwriter = "0.96"
+# Excel web-page exports: parse HTML as data and decode MHTML MIME parts.
+scraper = { version = "0.25", default-features = false }
+mailparse = "0.19"
 # Local database browser (F35) + SafeQueryEngine (F36): SQLite ONLY this
 # cycle — DuckDB is out of scope (the bundled libduckdb C++ build does not
 # fit the 6 GB dev machine). `vtab` exposes open documents as read-only

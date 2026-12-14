@@ -22,6 +22,7 @@ vi.mock("@tauri-apps/api/window", () => ({
 vi.mock("../lib/tauri", () => ({
   closeDocument: vi.fn().mockResolvedValue(undefined),
   probeOpen: vi.fn(),
+  excelInspect: vi.fn(),
   openFile: vi.fn(),
   startOpenIndexed: vi.fn(),
   getMeta: vi.fn(),
@@ -1046,4 +1047,22 @@ describe("project open queue + dirtiness (F37)", () => {
     // relink/removal (which the snapshot comparison alone cannot see).
     expect(s.isProjectDirty()).toBe(true);
   });
+});
+
+describe("Excel web-page open route", () => {
+  it.each(["sheet.htm", "sheet.HTML", "book.mht", "book.MHTML"])(
+    "opens %s with the Excel chooser, not the CSV parser",
+    async (file) => {
+      const path = `C:/data/${file}`;
+      const inspect = vi.mocked(api.excelInspect);
+      inspect.mockReset();
+      inspect.mockRejectedValueOnce(new Error("stop after routing"));
+      vi.mocked(api.probeOpen).mockClear();
+      await useStore.getState().openPath(path);
+      expect(inspect).toHaveBeenCalledWith(path);
+      expect(api.probeOpen).not.toHaveBeenCalled();
+      expect(useStore.getState().excelImport?.path).toBe(path);
+      useStore.getState().dismissExcelImport();
+    },
+  );
 });

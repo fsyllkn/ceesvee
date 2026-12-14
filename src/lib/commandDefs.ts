@@ -83,7 +83,17 @@ function staticCommands(): AppCommand[] {
     {
       id: "file.openExcel",
       title: "Open Excel…",
-      keywords: ["xlsx", "excel", "workbook", "spreadsheet", "sheet", "import", "table"],
+      keywords: [
+        "xlsx",
+        "html",
+        "mhtml",
+        "excel",
+        "workbook",
+        "spreadsheet",
+        "sheet",
+        "import",
+        "table",
+      ],
       category: "File",
       allowInEditable: true,
       run: () => void state().openExcelDialog(),

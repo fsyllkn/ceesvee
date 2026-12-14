@@ -6,6 +6,7 @@ import {
   defaultSource,
   headerCandidateChips,
   isValidA1Range,
+  isExcelWebPath,
   sheetKindLabel,
   visibilityLabel,
   type ExcelImportUi,
@@ -73,6 +74,7 @@ export function ExcelOpenDialog() {
 
   if (!st) return null;
 
+  const web = isExcelWebPath(st.path);
   const preview = st.preview;
   const importing = derive?.kind === "excelImport";
   const scanning = st.previewJobId != null;
@@ -259,17 +261,19 @@ export function ExcelOpenDialog() {
                   </select>
                 </Field>
 
-                <Field label="Formulas">
-                  <select
-                    value={ui.formula}
-                    onChange={(e) => patchUi({ formula: e.target.value as ExcelFormulaPolicy })}
-                    className={selectCls}
-                  >
-                    <option value="cachedResult">Use the cached result</option>
-                    <option value="formulaText">Keep the formula text</option>
-                    <option value="blank">Leave blank</option>
-                  </select>
-                </Field>
+                {!web && (
+                  <Field label="Formulas">
+                    <select
+                      value={ui.formula}
+                      onChange={(e) => patchUi({ formula: e.target.value as ExcelFormulaPolicy })}
+                      className={selectCls}
+                    >
+                      <option value="cachedResult">Use the cached result</option>
+                      <option value="formulaText">Keep the formula text</option>
+                      <option value="blank">Leave blank</option>
+                    </select>
+                  </Field>
+                )}
 
                 <div className="flex flex-wrap gap-x-4 gap-y-1.5 pt-0.5 text-xs">
                   <label className="flex items-center gap-2">
@@ -419,8 +423,7 @@ export function ExcelOpenDialog() {
             )}
 
             <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-              Importing creates a new CEESVEE document — there is no in-place `.xlsx` save, and the
-              original workbook is never modified.
+              Importing creates a new CEESVEE document. The original file is never modified.
             </p>
           </>
         )}

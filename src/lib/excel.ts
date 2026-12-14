@@ -455,3 +455,6 @@ export function suggestExcelFileName(base: string): string {
   const stem = base.replace(/\.[^.\\/]+$/, "");
   return `${stem}.xlsx`;
 }
+
+/** Excel web-page files use the workbook import chooser, not CSV parsing. */
+export const isExcelWebPath = (path: string): boolean => /\.(?:html?|mht(?:ml)?)$/i.test(path);

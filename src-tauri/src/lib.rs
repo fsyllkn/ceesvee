@@ -46,6 +46,7 @@ mod error;
 /// the multi-sheet typed export) consumed by the F34 command surface and the
 /// test harness.
 pub mod excel;
+mod excel_web;
 mod export;
 mod export_scope;
 /// Multi-facet exploration (F39): the cross-filtering facet engine — the ten

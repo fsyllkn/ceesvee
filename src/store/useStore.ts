@@ -40,6 +40,7 @@ import { annotationExportName } from "../lib/annotations";
 import { currentOpenOptions, fingerprintKey } from "../lib/reopen";
 import { defaultImportOptions } from "../lib/jsonImport";
 import { suggestJsonFileName } from "../lib/jsonExport";
+import { isExcelWebPath } from "../lib/excel";
 import {
   defaultColumnarOpenOptions,
   isColumnarPath,
@@ -265,6 +266,16 @@ const COLUMNAR_FILE_FILTERS = [
 
 /** File filter for the Excel `.xlsx` open/export dialogs (F34). */
 const EXCEL_FILE_FILTERS = [{ name: "Excel workbook", extensions: ["xlsx"] }];
+const EXCEL_WEB_EXTENSIONS = ["htm", "html", "mht", "mhtml"];
+const EXCEL_WEB_FILE_FILTER = { name: "HTML / MHTML tables", extensions: EXCEL_WEB_EXTENSIONS };
+const EXCEL_OPEN_FILTER = [
+  { name: "Excel workbook / HTML / MHTML", extensions: ["xlsx", ...EXCEL_WEB_EXTENSIONS] },
+];
+const OPEN_FILE_FILTERS = [
+  ...FILE_FILTERS.slice(0, -1),
+  EXCEL_WEB_FILE_FILTER,
+  FILE_FILTERS[FILE_FILTERS.length - 1],
+];
 
 /** File filters for a JSON / JSON Lines export target (F33). */
 const JSON_FILE_FILTERS = [
@@ -3285,7 +3296,7 @@ export const useStore = create<Store>((set, get) => {
     },
 
     openDialog: async () => {
-      const selected = await openFileDialog({ multiple: false, filters: FILE_FILTERS });
+      const selected = await openFileDialog({ multiple: false, filters: OPEN_FILE_FILTERS });
       if (typeof selected === "string") await get().openPath(selected);
     },
 
@@ -3300,7 +3311,7 @@ export const useStore = create<Store>((set, get) => {
     },
 
     openExcelDialog: async () => {
-      const selected = await openFileDialog({ multiple: false, filters: EXCEL_FILE_FILTERS });
+      const selected = await openFileDialog({ multiple: false, filters: EXCEL_OPEN_FILTER });
       if (typeof selected === "string") await get().openPath(selected);
     },
 
@@ -3346,7 +3357,7 @@ export const useStore = create<Store>((set, get) => {
       }
       // F34: Excel workbooks route through the open chooser (sheet/table/range
       // selection + import options), never the CSV open path.
-      if (lower.endsWith(".xlsx")) {
+      if (lower.endsWith(".xlsx") || isExcelWebPath(path)) {
         await get().openExcelImport(path);
         return;
       }

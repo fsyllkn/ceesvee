@@ -65,6 +65,7 @@ use crate::derived::DerivedDocumentBuilder;
 use crate::document::Document;
 use crate::dto::{ExcelColumnWidths, ExcelExportOptions, ExportScope};
 use crate::error::{AppError, AppResult};
+use crate::excel_web;
 use crate::export_scope;
 use crate::job::JobCtx;
 use crate::save;
@@ -476,6 +477,33 @@ fn data_to_cell(d: &Data) -> (String, CellKind) {
 /// ranges, formula and merged-cell counts, header candidates and a bounded
 /// preview per sheet. Read-only — nothing is imported.
 pub fn inspect(path: &Path, ctx: Option<&JobCtx>) -> AppResult<WorkbookInfo> {
+    if excel_web::is_web_path(path) {
+        let sheets = excel_web::read(path, ctx)?
+            .into_iter()
+            .map(|sheet| SheetInfo {
+                name: sheet.name,
+                visibility: "visible".into(),
+                kind: "worksheet".into(),
+                has_data: true,
+                start_row: 0,
+                start_col: 0,
+                used_rows: sheet.cells.height() as u32,
+                used_cols: sheet.cells.width() as u32,
+                formula_count: 0,
+                merged_count: sheet.merges.len() as u64,
+                formulas_without_cached_results: 0,
+                header_candidates: header_candidates(&sheet.cells),
+                preview_rows: preview_of(&sheet.cells),
+            })
+            .collect();
+        return Ok(WorkbookInfo {
+            has_1904_epoch: false,
+            sheets,
+            tables: Vec::new(),
+            named_ranges: Vec::new(),
+            warnings: vec![excel_web::WARNING.into()],
+        });
+    }
     let mut wb = open(path)?;
     let has_1904 = wb.has_1904_epoch();
     let sheets_meta: Vec<Sheet> = wb.sheets_metadata().to_vec();
@@ -944,6 +972,9 @@ fn infer_column(kinds: &[CellKind]) -> LogicalType {
 /// Materialise the selected source into a [`Grid`] (the shared core of
 /// [`preview`] and [`import`]).
 fn materialize(path: &Path, opts: &ExcelImportOptions, ctx: Option<&JobCtx>) -> AppResult<Grid> {
+    if excel_web::is_web_path(path) {
+        return materialize_web(path, opts, ctx);
+    }
     let mut wb = open(path)?;
     let has_1904 = wb.has_1904_epoch();
     let region = resolve_region(&mut wb, opts)?;
@@ -961,17 +992,69 @@ fn materialize(path: &Path, opts: &ExcelImportOptions, ctx: Option<&JobCtx>) -> 
 
     // An empty-body table degrades to a header-only import.
     let region_has_data = region.start.0 <= region.end.0 && region.start.1 <= region.end.1;
-    let (mut cells, mut kinds, uncached) = if region_has_data {
+    let region_cells = if region_has_data {
         read_region(&values, formulas.as_ref(), &merges, &region, opts, ctx)?
     } else {
         (Vec::new(), Vec::new(), 0)
     };
 
+    finish_grid(region, has_1904, opts, region_cells, Vec::new())
+}
+
+fn materialize_web(
+    path: &Path,
+    opts: &ExcelImportOptions,
+    ctx: Option<&JobCtx>,
+) -> AppResult<Grid> {
+    if opts.table.is_some() || opts.named_range.is_some() {
+        return Err(AppError::invalid(
+            "choose a table from the web-page sheet list",
+        ));
+    }
+    let sheets = excel_web::read(path, ctx)?;
+    let sheet = sheets
+        .into_iter()
+        .find(|s| opts.sheet.as_ref().is_none_or(|name| name == &s.name))
+        .ok_or_else(|| AppError::invalid("the selected web-page table was not found"))?;
+    let last = (
+        sheet.cells.height() as u32 - 1,
+        sheet.cells.width() as u32 - 1,
+    );
+    let (start, end) = if let Some(a1) = &opts.range {
+        let (start, end) = parse_a1_range(a1)?;
+        let end = (last.0.min(end.0), last.1.min(end.1));
+        if start.0 > end.0 || start.1 > end.1 {
+            return Err(AppError::invalid(
+                "the range does not overlap the selected web-page table",
+            ));
+        }
+        (start, end)
+    } else {
+        ((0, 0), last)
+    };
+    let region = Region {
+        source_label: format!("web-page table \"{}\"", sheet.name),
+        sheet: sheet.name,
+        start,
+        end,
+        table_headers: None,
+    };
+    let cells = read_region(&sheet.cells, None, &sheet.merges, &region, opts, ctx)?;
+    finish_grid(region, false, opts, cells, vec![excel_web::WARNING.into()])
+}
+
+fn finish_grid(
+    region: Region,
+    has_1904: bool,
+    opts: &ExcelImportOptions,
+    (mut cells, mut kinds, uncached): RegionCells,
+    mut warnings: Vec<String>,
+) -> AppResult<Grid> {
     // Header extraction.
     let (headers, has_header) = if let Some(table_headers) = region.table_headers {
         // Tables: the top region row IS the header row; drop it, use the
         // table's authoritative column names.
-        if region_has_data && !cells.is_empty() {
+        if !cells.is_empty() {
             cells.remove(0);
             kinds.remove(0);
         }
@@ -1060,7 +1143,6 @@ fn materialize(path: &Path, opts: &ExcelImportOptions, ctx: Option<&JobCtx>) -> 
         .map(|c| infer_column(&kinds.iter().map(|row| row[c]).collect::<Vec<_>>()))
         .collect();
 
-    let mut warnings = Vec::new();
     if uncached > 0 {
         warnings.push(format!(
             "{uncached} formula cell(s) in the selection have no cached result; CEESVEE does not \
@@ -2185,6 +2267,64 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("unique"));
+    }
+
+    #[test]
+    fn web_page_values_round_trip_as_typed_xlsx() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("report.html");
+        let html = r#"<table><caption>明细</caption><tr><th>编号<th>金额<th>日期<th>备注
+            <tr><td x:str>000012345678901234<td x:num>-363.00<td x:num>2026-12-14<td x:str>=1+1
+            <tr><td x:str>000000000000000001<td x:num>25.50<td x:num>2026-12-15<td>&nbsp;
+            </table>"#;
+        std::fs::write(&src, html).unwrap();
+        let info = inspect(&src, None).unwrap();
+        assert_eq!(info.sheets[0].name, "明细");
+        let opts = sheet_opts("明细");
+        let preview = preview(&src, &opts, None).unwrap();
+        assert_eq!(preview.row_count, 2);
+        assert_eq!(preview.sample_rows[0][0], "000012345678901234");
+        assert_eq!(preview.columns[1].inferred_type, LogicalType::Float);
+        assert_eq!(preview.columns[2].inferred_type, LogicalType::Datetime);
+        let doc = import(&src, &opts, dir.path(), 1, None).unwrap();
+        let dst = dir.path().join("typed.xlsx");
+        let (_reg, job) = ctx();
+        export(
+            &[SheetSource {
+                doc: &doc,
+                name: "Test".into(),
+                scope: ExportScope::All,
+                expected_revision: doc.revision(),
+                grid_widths_px: None,
+            }],
+            &dst,
+            &ExcelExportOptions {
+                typed: true,
+                ..Default::default()
+            },
+            &job,
+        )
+        .unwrap();
+        let mut wb: Xlsx<_> = cal_open(&dst).unwrap();
+        let data = wb.worksheet_range("Test").unwrap();
+        assert_eq!(
+            data.get_value((1, 0)).and_then(DataType::get_string),
+            Some("000012345678901234")
+        );
+        assert_eq!(
+            data.get_value((1, 1)).and_then(DataType::as_f64),
+            Some(-363.0)
+        );
+        assert_eq!(
+            data.get_value((1, 2)).and_then(DataType::as_date),
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 14)
+        );
+        assert_eq!(
+            data.get_value((1, 3)).and_then(DataType::get_string),
+            Some("=1+1")
+        );
+        assert!(data.get_value((2, 3)).is_none_or(DataType::is_empty));
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), html);
     }
 
     // ----- typed export -------------------------------------------------------

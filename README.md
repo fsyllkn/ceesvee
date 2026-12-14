@@ -58,6 +58,11 @@ and faithful on large, real-world delimited files.**
   explode into rows, or drop). Signed/unsigned 64-bit integers, exact
   decimal precision/scale, timestamps with timezone, and null-vs-empty-string
   all survive intact.
+- **Import Excel web pages (`.htm`, `.html`, `.mht`, `.mhtml`)** — choose
+  **Open Excel…**, select a table or an embedded worksheet, and preview before
+  importing. The importer reads cells without rendering the page, executing
+  scripts, or loading linked files. For a multi-file Excel web page, open the
+  actual worksheet HTML or save the workbook as single-file MHTML or XLSX.
 - **Open Excel `.xlsx`** — a chooser lists every sheet (including hidden and
   very-hidden ones), named tables and ranges, used ranges and dimensions, and
   formula/merged-cell counts. Pick a sheet, table or cell range; choose the
