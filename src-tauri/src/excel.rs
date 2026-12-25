@@ -40,11 +40,11 @@
 //! open tab) into a single workbook. Values only — never formulas. Optional
 //! bold+filled header styling, a frozen header row, an autofilter over the used
 //! range and column widths (from the caller's grid widths or autofit). With
-//! `typed`, columns carrying an F31 schema export real typed values
-//! (integers/decimals/floats as numbers, booleans as booleans, dates/datetimes
-//! as Excel dates); text stays text and any cell that is invalid under its
-//! declared schema falls back to text. Excel's hard limits (1,048,576 rows ×
-//! 16,384 columns) are validated BEFORE a byte is written, and the workbook is
+//! `typed`, declared F31 schemas take precedence; undeclared CSV cells are
+//! conservatively detected as numbers or dates. Identifier headers, leading
+//! zeros and numbers beyond Excel's precision stay text. Invalid declared
+//! values fall back to text; disabling typed export keeps all values as text.
+//! Excel's hard limits (1,048,576 rows × 16,384 columns) are validated BEFORE a byte is written, and the workbook is
 //! committed through the F03 atomic-save pipeline, so a failure or cancellation
 //! never touches an existing destination.
 
@@ -1258,15 +1258,14 @@ pub fn import(
         None => Ok(()),
     })?;
 
-    // Attach the inferred schema for non-text columns (numbers/dates/booleans).
+    // Attach text schemas too: workbook text cells (including numeric-looking
+    // strings) must not be auto-coerced on a later typed export.
     let ids = doc.column_ids().to_vec();
     let headers = doc.headers().to_vec();
     for (i, id) in ids.iter().enumerate() {
         let logical = grid.col_types.get(i).copied().unwrap_or(LogicalType::Text);
-        if logical != LogicalType::Text {
-            let name = headers.get(i).cloned().unwrap_or_default();
-            doc.set_column_schema(ColumnSchema::new(id.clone(), name, logical));
-        }
+        let name = headers.get(i).cloned().unwrap_or_default();
+        doc.set_column_schema(ColumnSchema::new(id.clone(), name, logical));
     }
     Ok(doc)
 }
@@ -1368,6 +1367,149 @@ fn header_format() -> Format {
         .set_pattern(FormatPattern::Solid)
 }
 
+/// Keep identifier columns as strings even when all their values look numeric.
+fn identifier_header(header: &str) -> bool {
+    let h = header.trim().to_lowercase();
+    let chinese = [
+        "身份证",
+        "身份证号",
+        "身份证号码",
+        "证件号",
+        "证件号码",
+        "统一社会信用代码",
+        "信用代码",
+        "银行卡",
+        "银行账号",
+        "银行账户",
+        "账号",
+        "帐号",
+        "账户号",
+        "账户号码",
+        "账号号码",
+        "手机号",
+        "手机号码",
+        "电话号码",
+        "联系电话",
+        "邮政编码",
+        "邮编",
+        "编号",
+        "编码",
+        "代码",
+        "单号",
+        "卡号",
+        "票号",
+        "税号",
+        "凭证号",
+        "合同号",
+        "发票号",
+        "证书号",
+        "合同号码",
+        "发票号码",
+    ];
+    chinese.iter().any(|suffix| h.ends_with(*suffix))
+        || h.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
+            matches!(
+                word,
+                "id" | "code" | "zip" | "postcode" | "phone" | "iban" | "ssn"
+            )
+        })
+        || matches!(
+            h.replace([' ', '_', '-'], "").as_str(),
+            "accountnumber"
+                | "bankaccount"
+                | "bankaccountnumber"
+                | "cardnumber"
+                | "phonenumber"
+                | "identitynumber"
+                | "customerid"
+                | "employeeid"
+        )
+}
+
+/// Excel guarantees only 15 significant decimal digits, not the full f64
+/// integer range. Do not turn an over-precision number into a rounded cell.
+fn excel_decimal_safe(d: &schema::DecimalValue) -> bool {
+    let integer_digits = d.digits.len().saturating_sub(d.scale as usize);
+    let fraction_zeros = d.digits.len() - d.digits.trim_end_matches('0').len();
+    let significant = d.digits.len() - fraction_zeros.min(d.scale as usize);
+    integer_digits <= 15 && significant <= 15
+}
+
+fn excel_float_safe(f: f64, nonzero: bool) -> bool {
+    f.is_normal() || (f == 0.0 && !nonzero)
+}
+
+/// Numeric auto-detection deliberately accepts only unambiguous decimal
+/// notation (including properly grouped thousands and scientific notation).
+/// Match first, then use the existing exact decimal parser for precision.
+fn auto_number(cell: &str) -> Option<f64> {
+    static NUMBER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static DECIMAL: std::sync::OnceLock<ColumnSchema> = std::sync::OnceLock::new();
+    let number = NUMBER.get_or_init(|| {
+        regex::Regex::new(r"^[+-]?(?:(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$").unwrap()
+    });
+    if !number.is_match(cell) {
+        return None;
+    }
+    let mantissa = cell.split(['e', 'E']).next()?;
+    let unsigned = mantissa.trim_start_matches(['+', '-']);
+    if unsigned.starts_with('0')
+        && unsigned
+            .as_bytes()
+            .get(1)
+            .is_some_and(|b| b.is_ascii_digit() || *b == b',')
+    {
+        return None;
+    }
+    let probe = DECIMAL.get_or_init(|| ColumnSchema::new("", "", LogicalType::Decimal));
+    let TypedValue::Decimal(d) = schema::parse_typed(mantissa, probe).ok()? else {
+        return None;
+    };
+    if !excel_decimal_safe(&d) {
+        return None;
+    }
+    let f = if cell.contains(',') {
+        cell.replace(',', "").parse::<f64>().ok()?
+    } else {
+        cell.parse::<f64>().ok()?
+    };
+    excel_float_safe(f, d.digits != "0").then_some(f)
+}
+
+/// For undeclared columns, infer each cell independently so a blank or
+/// nonnumeric remark in an otherwise numeric column does not disable SUM.
+fn write_auto(
+    ws: &mut rust_xlsxwriter::Worksheet,
+    row: u32,
+    col: u16,
+    cell: &str,
+    date_fmt: &Format,
+    datetime_fmt: &Format,
+) -> AppResult<bool> {
+    let value = cell.trim();
+    if value.is_empty() {
+        return Ok(cell.is_empty());
+    }
+    if let Some(n) = auto_number(value) {
+        ws.write_number(row, col, n).map_err(write_err)?;
+        return Ok(true);
+    }
+    // Do not mistake compact numeric IDs or formula-looking text for dates.
+    if value.as_bytes()[0].is_ascii_digit()
+        && (value.contains('/') || value.contains('-') || value.matches('.').count() >= 2)
+    {
+        static DATE: std::sync::OnceLock<ColumnSchema> = std::sync::OnceLock::new();
+        static DATETIME: std::sync::OnceLock<ColumnSchema> = std::sync::OnceLock::new();
+        let date = DATE.get_or_init(|| ColumnSchema::new("", "", LogicalType::Date));
+        let datetime = DATETIME.get_or_init(|| ColumnSchema::new("", "", LogicalType::Datetime));
+        if write_typed(ws, row, col, value, date, date_fmt, datetime_fmt)? {
+            return Ok(true);
+        }
+        return write_typed(ws, row, col, value, datetime, date_fmt, datetime_fmt);
+    }
+    Ok(false)
+}
+
 /// Try to write `cell` as a typed value under `schema`; `Ok(true)` when a typed
 /// value was written, `Ok(false)` when the caller should fall back to text.
 fn write_typed(
@@ -1379,10 +1521,15 @@ fn write_typed(
     date_fmt: &Format,
     datetime_fmt: &Format,
 ) -> AppResult<bool> {
+    // Text schemas (including imported workbook text columns) preserve the
+    // original cell, even whitespace; explicit null tokens remain honoured.
+    if schema.logical_type == LogicalType::Text && schema.null_tokens.is_empty() {
+        return Ok(false);
+    }
     match schema::classify(Some(cell), schema) {
         CellState::Valid(TypedValue::Integer(v)) => {
-            // Only integers f64 can hold exactly; larger ones stay text.
-            if v.unsigned_abs() <= (1u128 << 53) {
+            // Excel's precision limit is stricter than f64's 53-bit range.
+            if v.unsigned_abs() <= 999_999_999_999_999 {
                 ws.write_number(row, col, v as f64).map_err(write_err)?;
                 Ok(true)
             } else {
@@ -1390,15 +1537,25 @@ fn write_typed(
             }
         }
         CellState::Valid(TypedValue::Decimal(d)) => match d.to_plain_string().parse::<f64>() {
-            Ok(f) if f.is_finite() => {
+            Ok(f) if excel_decimal_safe(&d) && excel_float_safe(f, d.digits != "0") => {
                 ws.write_number(row, col, f).map_err(write_err)?;
                 Ok(true)
             }
             _ => Ok(false),
         },
         CellState::Valid(TypedValue::Float(f)) => {
-            ws.write_number(row, col, f).map_err(write_err)?;
-            Ok(true)
+            // Recover exact mantissa digits before the f64 conversion, using
+            // the declared locale. This also protects inferred float schemas.
+            let mut probe = schema.clone();
+            probe.logical_type = LogicalType::Decimal;
+            let mantissa = cell.trim().split(['e', 'E']).next().unwrap_or("");
+            if let Ok(TypedValue::Decimal(d)) = schema::parse_typed(mantissa, &probe) {
+                if excel_decimal_safe(&d) && excel_float_safe(f, d.digits != "0") {
+                    ws.write_number(row, col, f).map_err(write_err)?;
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
         CellState::Valid(TypedValue::Boolean(b)) => {
             ws.write_boolean(row, col, b).map_err(write_err)?;
@@ -1489,6 +1646,12 @@ fn write_sheet(
         })
         .collect();
 
+    let auto_columns: Vec<bool> = plan
+        .cols
+        .iter()
+        .map(|&c| options.typed && !headers.get(c).is_some_and(|h| identifier_header(h)))
+        .collect();
+
     let mut written = 0u32;
     let mut pending = 0u64;
     let mut err: Option<AppError> = None;
@@ -1500,6 +1663,15 @@ fn write_sheet(
             let typed_ok = match &schemas[j] {
                 Some(schema) => {
                     match write_typed(ws, out_row, col, cell, schema, &date_fmt, &datetime_fmt) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            err = Some(e);
+                            return Ok(false);
+                        }
+                    }
+                }
+                None if auto_columns[j] => {
+                    match write_auto(ws, out_row, col, cell, &date_fmt, &datetime_fmt) {
                         Ok(v) => v,
                         Err(e) => {
                             err = Some(e);
@@ -1848,7 +2020,11 @@ mod tests {
         assert_eq!(rows[0][0], "00501", "leading-zero text preserved exactly");
         assert_eq!(rows[0][1], "42");
         // The code column is text (never numeric-coerced); qty is numeric.
-        assert!(doc.column_schema_at(0).is_none(), "code stays plain text");
+        assert_eq!(
+            doc.column_schema_at(0).map(|s| s.logical_type),
+            Some(LogicalType::Text),
+            "code stays plain text"
+        );
         assert!(
             doc.column_schema_at(1)
                 .map(|s| s.logical_type.is_numeric())
@@ -2239,7 +2415,7 @@ mod tests {
         assert!(names.contains(&"First".to_string()) && names.contains(&"Second".to_string()));
         let first = wb.worksheet_range("First").unwrap();
         assert_eq!(first.get_value((0, 0)), Some(&Data::String("a".into())));
-        assert_eq!(first.get_value((1, 1)), Some(&Data::String("2".into())));
+        assert_eq!(first.get_value((1, 1)), Some(&Data::Float(2.0)));
         let second = wb.worksheet_range("Second").unwrap();
         assert_eq!(second.get_value((1, 0)), Some(&Data::String("hi".into())));
     }
@@ -2336,6 +2512,214 @@ mod tests {
     // ----- typed export -------------------------------------------------------
 
     #[test]
+    fn csv_pipe_default_export_writes_summable_numbers_and_preserves_identifiers() {
+        let csv = concat!(
+            "金额|数量|身份证号|客户编号|日期|时间|长数字|备注|账户号\n",
+            "-363.00|2|123456789012345678|000123|2026-12-14|2026-12-14 12:30:45|1234567890123456|=1+1|123456\n",
+            "1,234.50|3|12345678901234567X|123456|2026/12/15|2026-12-15 00:00:00|00000000123|hello|654321\n",
+            "25.50|0|123456789012345|000124|2026-12-16||999999999999999||\n",
+            "异常|1|||||0.1234567890123456||\n",
+            "||||||||\n",
+        );
+        let d = doc_from(csv, true);
+        assert_eq!(d.n_cols(), 9);
+        assert!(
+            d.column_schema_at(0).is_none(),
+            "ordinary CSV has no schema"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("csv.xlsx");
+        let sources = [SheetSource {
+            doc: &d,
+            name: "Data".into(),
+            scope: ExportScope::All,
+            expected_revision: d.revision(),
+            grid_widths_px: None,
+        }];
+        let (_reg, c) = ctx();
+        export(&sources, &dest, &ExcelExportOptions::default(), &c).unwrap();
+        let mut wb: Xlsx<_> = cal_open(&dest).unwrap();
+        let r = wb.worksheet_range("Data").unwrap();
+
+        // Check native cell variants, not as_f64() on a String, which could
+        // hide this regression. Excel SUM also ignores strings in a range.
+        let amounts = [-363.0, 1234.5, 25.5];
+        let mut sum = 0.0;
+        for (i, expected) in amounts.iter().enumerate() {
+            match r.get_value(((i + 1) as u32, 0)) {
+                Some(Data::Float(v)) => {
+                    assert_eq!(v, expected);
+                    sum += v;
+                }
+                other => panic!("expected a native numeric cell, got {other:?}"),
+            }
+        }
+        assert_eq!(sum, 897.0);
+        assert_eq!(r.get_value((4, 0)), Some(&Data::String("异常".into())));
+        assert_eq!(r.get_value((1, 1)), Some(&Data::Float(2.0)));
+        assert_eq!(r.get_value((3, 1)), Some(&Data::Float(0.0)));
+        for (row, col, expected) in [
+            (1, 2, "123456789012345678"),
+            (2, 2, "12345678901234567X"),
+            (3, 2, "123456789012345"),
+            (1, 3, "000123"),
+            (2, 3, "123456"),
+            (1, 6, "1234567890123456"),
+            (2, 6, "00000000123"),
+            (4, 6, "0.1234567890123456"),
+            (1, 7, "=1+1"),
+            (1, 8, "123456"),
+        ] {
+            assert_eq!(
+                r.get_value((row, col)),
+                Some(&Data::String(expected.into()))
+            );
+        }
+        assert_eq!(r.get_value((3, 6)), Some(&Data::Float(999999999999999.0)));
+        assert!(matches!(r.get_value((1, 4)), Some(Data::DateTime(_))));
+        assert_eq!(
+            r.get_value((2, 4)).and_then(DataType::as_date),
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 15)
+        );
+        assert_eq!(
+            r.get_value((1, 5)).and_then(DataType::as_datetime),
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 14).and_then(|d| d.and_hms_opt(12, 30, 45))
+        );
+        assert!(r.get_value((3, 5)).is_none_or(DataType::is_empty));
+        assert!(r.get_value((5, 0)).is_none_or(DataType::is_empty));
+    }
+
+    #[test]
+    fn auto_number_rejects_precision_loss_leading_zeros_and_bad_grouping() {
+        for (raw, expected) in [
+            ("-363.00", -363.0),
+            ("1,234,567.89", 1234567.89),
+            ("0.00", 0.0),
+            ("0.125", 0.125),
+            ("123456789012345.00", 123456789012345.0),
+            ("1.25e3", 1250.0),
+        ] {
+            assert_eq!(auto_number(raw), Some(expected), "{raw}");
+        }
+        for raw in [
+            "000123",
+            "-001",
+            "0,123",
+            "1234567890123456",
+            "1234567890123456.00",
+            "0.1234567890123456",
+            "12345678901234567X",
+            "1,23",
+            "1234,567",
+            "1e999",
+            "1e-999",
+            "NaN",
+            "Infinity",
+            "=1+1",
+        ] {
+            assert_eq!(auto_number(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn explicit_text_and_all_text_option_override_auto_detection() {
+        let mut d = doc_from(
+            "label,amount,longint,longfloat\n123,25.50,1234567890123456,123456789012345678\n",
+            true,
+        );
+        let ids = d.column_ids().to_vec();
+        d.set_column_schema(ColumnSchema::new(
+            ids[0].clone(),
+            "label",
+            LogicalType::Text,
+        ));
+        d.set_column_schema(ColumnSchema::new(
+            ids[2].clone(),
+            "longint",
+            LogicalType::Integer,
+        ));
+        d.set_column_schema(ColumnSchema::new(
+            ids[3].clone(),
+            "longfloat",
+            LogicalType::Float,
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let sources = [SheetSource {
+            doc: &d,
+            name: "Data".into(),
+            scope: ExportScope::All,
+            expected_revision: d.revision(),
+            grid_widths_px: None,
+        }];
+        for typed in [true, false] {
+            let dest = dir.path().join(format!("typed-{typed}.xlsx"));
+            let (_reg, c) = ctx();
+            export(
+                &sources,
+                &dest,
+                &ExcelExportOptions {
+                    typed,
+                    ..Default::default()
+                },
+                &c,
+            )
+            .unwrap();
+            let mut wb: Xlsx<_> = cal_open(&dest).unwrap();
+            let r = wb.worksheet_range("Data").unwrap();
+            assert_eq!(r.get_value((1, 0)), Some(&Data::String("123".into())));
+            assert_eq!(
+                r.get_value((1, 2)),
+                Some(&Data::String("1234567890123456".into()))
+            );
+            assert_eq!(
+                r.get_value((1, 3)),
+                Some(&Data::String("123456789012345678".into()))
+            );
+            if typed {
+                assert_eq!(r.get_value((1, 1)), Some(&Data::Float(25.5)));
+            } else {
+                assert_eq!(r.get_value((1, 1)), Some(&Data::String("25.50".into())));
+            }
+        }
+    }
+
+    #[test]
+    fn imported_numeric_looking_text_is_not_auto_coerced() {
+        let (_dir, path) = book(|wb| {
+            let ws = wb.add_worksheet();
+            ws.set_name("Sheet1")?;
+            ws.write_string(0, 0, "label")?;
+            ws.write_string(1, 0, "123")?;
+            ws.write_string(2, 0, "2026-12-25")?;
+            Ok(())
+        });
+        let (_cache, d) = import_grid(&path, &sheet_opts("Sheet1"));
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("text.xlsx");
+        let (_reg, c) = ctx();
+        export(
+            &[SheetSource {
+                doc: &d,
+                name: "Data".into(),
+                scope: ExportScope::All,
+                expected_revision: d.revision(),
+                grid_widths_px: None,
+            }],
+            &dest,
+            &ExcelExportOptions::default(),
+            &c,
+        )
+        .unwrap();
+        let mut wb: Xlsx<_> = cal_open(&dest).unwrap();
+        let r = wb.worksheet_range("Data").unwrap();
+        assert_eq!(r.get_value((1, 0)), Some(&Data::String("123".into())));
+        assert_eq!(
+            r.get_value((2, 0)),
+            Some(&Data::String("2026-12-25".into()))
+        );
+    }
+
+    #[test]
     fn typed_export_writes_numbers_booleans_and_dates() {
         let mut d = doc_from("n,flag,when\n42,true,2020-01-15\n", true);
         let ids = d.column_ids().to_vec();
@@ -2423,9 +2807,8 @@ mod tests {
     }
 
     #[test]
-    fn untyped_export_keeps_leading_zero_codes_as_text() {
-        // Without a schema, a numeric-looking code stays a string cell so its
-        // leading zero survives the round-trip.
+    fn auto_export_keeps_leading_zero_codes_as_text() {
+        // Auto detection never strips leading zeros from numeric-looking codes.
         let d = doc_from("code\n00501\n", true);
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("codes.xlsx");

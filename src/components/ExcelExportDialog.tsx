@@ -270,7 +270,7 @@ export function ExcelExportDialog({ onClose }: { onClose: () => void }) {
             Add an autofilter
           </Check>
           <Check checked={opts.typed} onChange={(v) => patch({ typed: v })}>
-            Typed numbers, dates & booleans (from the schema)
+            Typed numbers, dates & booleans (schema or safe detection)
           </Check>
           <Check
             checked={opts.backup === "single"}

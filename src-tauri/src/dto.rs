@@ -501,7 +501,7 @@ pub enum ExcelColumnWidths {
 }
 
 /// Options controlling an Excel `.xlsx` export (F34). Values only — never
-/// formulas. Typed emission consults the F31 schema; text stays text.
+/// formulas. Typed emission honours F31 schemas and safely detects numbers/dates otherwise.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ExcelExportOptions {
@@ -512,7 +512,7 @@ pub struct ExcelExportOptions {
     /// Add an autofilter over the used range (header row required).
     pub autofilter: bool,
     pub column_widths: ExcelColumnWidths,
-    /// Emit typed numbers/dates/booleans for schema-carrying columns.
+    /// Emit declared types and safely detect numbers/dates in undeclared columns.
     pub typed: bool,
     /// Backup policy for the previous destination file.
     pub backup: BackupPolicy,
